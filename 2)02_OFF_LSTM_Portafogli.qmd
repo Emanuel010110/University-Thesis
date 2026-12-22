@@ -1,0 +1,716 @@
+# Obiettivo. Confrontare LSTM-MSE, LSTM-QLIKE e Naive sulle stesse date. Per ciascuna previsione si osservano l’errore, il risultato del portafoglio e il valore per l’investitore. Equal Weight entra soltanto negli ultimi due confronti.
+
+# Preparazione
+```{r}
+library(tidyverse)
+dati <- readRDS(file.choose())
+cartella <- "risultati_lstm_semplice"
+riusa_stima <- FALSE
+
+finestre <- c(6L, 12L, 24L)
+seme <- 2026L
+capitale_iniziale <- 10000
+costo_transazione <- 0.001  # 10 punti base per acquisti e vendite
+rf_annuo <- 0
+avversione <- c(1, 3, 5, 10)
+
+
+dir.create(cartella, recursive = TRUE, showWarnings = FALSE)
+if (file.access(cartella, 2) != 0) stop("Scegli una cartella scrivibile.")
+
+file_stima <- file.path(cartella, "stime_lstm.rds")
+```
+
+# Una riga per titolo e mese
+Per prevedere la volatilità usiamo solo i dati mensili. I rendimenti giornalieri serviranno più avanti. Controllo che ogni titolo abbia esattamente i 251 mesi previsti.
+```{r}
+titoli <- sort(dati$titoli_portafoglio$symbol)
+calendario <- arrange(dati$calendario_mensile, month)
+mesi <- calendario$month
+
+stopifnot(length(titoli) == 100, !anyDuplicated(titoli), !anyNA(titoli))
+stopifnot(identical(mesi, seq(as.Date("2006-01-01"), by = "month", length.out = 251)))
+stopifnot(identical(calendario$fase, rep(c("training", "validation", "test"), c(144, 36, 71))))
+
+serie <- dati$mensili_100 |>
+  select(symbol, month, log_varianza_yz) |>
+  arrange(symbol, month)
+
+duplicati <- serie |> count(symbol, month) |> filter(n > 1)
+if (nrow(duplicati) > 0) stop("Controlla la tabella duplicati.")
+
+griglia <- expand_grid(symbol = titoli, month = mesi) |>
+  left_join(serie, by = c("symbol", "month")) |>
+  left_join(select(calendario, month, fase), by = "month")
+
+buchi <- filter(griglia, !is.finite(log_varianza_yz))
+if (nrow(buchi) > 0) stop("Controlla la tabella buchi.")
+
+training <- filter(griglia, fase == "training")
+stima <- filter(griglia, fase != "test")
+mesi_test <- mesi[calendario$fase == "test"]
+stopifnot(dati$data_fotografia_indice < min(mesi_test))
+
+head(griglia)
+```
+
+# Persistenza nel training
+# Quanto conta il passato dello stesso titolo?
+Calcolo le autocorrelazioni da 1 a 36 mesi per ogni titolo. Escludo il primo valore restituito da acf(), che rappresenta il ritardo zero. Il test di Ljung–Box verifica congiuntamente se le prime 12 autocorrelazioni sono nulle.
+```{r}
+autocorrelazioni <- training |>
+  group_by(symbol) |>
+  reframe(
+    ritardo = 1:36,
+    correlazione = as.numeric(acf(log_varianza_yz, lag.max = 36, plot = FALSE)$acf)[-1]
+  )
+
+test_ljung <- training |>
+  group_by(symbol) |>
+  summarise(p_value = Box.test(log_varianza_yz, lag = 12, type = "Ljung-Box")$p.value)
+
+persistenza <- autocorrelazioni |>
+  filter(ritardo %in% c(1, 3, 6, 12)) |>
+  pivot_wider(names_from = ritardo, names_prefix = "ACF_", values_from = correlazione) |>
+  left_join(test_ljung, by = "symbol")
+
+acf_media <- autocorrelazioni |>
+  group_by(ritardo) |>
+  summarise(media = mean(correlazione))
+
+sum(test_ljung$p_value < 0.05)
+sum(test_ljung$p_value < 0.01)
+filter(acf_media, ritardo %in% c(1, 3, 6, 12))
+```
+
+```{r}
+ggplot(persistenza, aes(x = ACF_1)) +
+  geom_histogram(bins = 15, fill = "steelblue",
+                 colour = "white") +
+  geom_vline(
+    xintercept = mean(persistenza$ACF_1),
+    colour = "red", linetype = "dashed"
+  ) +
+  labs(
+    title = "Persistenza della log-varianza Yang-Zhang",
+    subtitle = "100 titoli S&P 500 — Training 2006-2017",
+    x = "Autocorrelazione al primo ritardo",
+    y = "Numero di titoli"
+  ) +
+  theme_minimal()
+
+ggplot(acf_media, aes(ritardo, media)) +
+  geom_col(fill = "steelblue") +
+  geom_vline(xintercept = finestre, linetype = "dashed") +
+  labs(x = "Ritardo mensile", y = "Autocorrelazione media") +
+  theme_minimal()
+```
+
+# I titoli più volatili mantengono la loro posizione?
+Il primo raggruppamento recupera il mese precedente per lo stesso titolo. Il secondo confronta le graduatorie dei titoli in due mesi consecutivi. La correlazione di Spearman è utile perché i pesi dipendono dalle differenze di volatilità tra i titoli.
+```{r}
+persistenza_cross <- training |>
+  group_by(symbol) |>
+  mutate(precedente = lag(log_varianza_yz)) |>
+  filter(!is.na(precedente)) |>
+  group_by(month) |>
+  summarise(spearman = cor(log_varianza_yz, precedente, method = "spearman"))
+
+mean(persistenza_cross$spearman)
+
+ggplot(persistenza_cross, aes(month, spearman)) +
+  geom_line(colour = "steelblue") +
+  labs(x = NULL, y = "Correlazione di Spearman") +
+  theme_minimal()
+```
+
+# Dalle osservazioni alle sequenze
+# Standardizzo i titoli
+Per ogni titolo sottraggo la sua media e divido per la sua deviazione standard. Prima della validazione le calcolo sui soli dati 2006-2017. Dopo la scelta del modello ripeto il calcolo sul periodo 2006-2020. In entrambi i casi le statistiche vengono applicate anche ai mesi successivi, senza usare quei mesi per stimarle.
+```{r}
+standardizza <- function(storia) {
+  parametri <- storia |>
+    group_by(symbol) |>
+    summarise(media = mean(log_varianza_yz), dev = sd(log_varianza_yz))
+
+  if (any(parametri$dev <= 0)) stop("Un titolo ha varianza nulla.")
+
+  griglia |>
+    left_join(parametri, by = "symbol") |>
+    arrange(symbol, month) |>
+    mutate(z = (log_varianza_yz - media) / dev)
+}
+
+dati_training <- standardizza(training)
+dati_finali <- standardizza(stima)
+head(dati_training)
+```
+
+# Come nasce un esempio per la rete
+Per prevedere gennaio 2021 con 12 mesi di storia, la rete legge gennaio-dicembre 2020 dello stesso titolo. Per febbraio 2021 la finestra avanza di un mese. I valori osservati entrano nella storia soltanto quando il loro mese è concluso.
+
+La tabella seguente rende visibile il meccanismo per il primo titolo, usando tre mesi per brevità. Questa illustrazione non cambia le finestre effettive.
+```{r}
+dati_finali |>
+  filter(symbol == titoli[1]) |>
+  mutate(tre_mesi_fa = lag(z, 3),
+         due_mesi_fa = lag(z, 2),
+         mese_scorso = lag(z, 1)) |>
+  filter(fase == "test") |>
+  select(symbol, month, tre_mesi_fa, due_mesi_fa, mese_scorso, obiettivo = z) |>
+  head(3)
+```
+La funzione ripete l’operazione per 6, 12 o 24 mesi. Ogni colonna di "storia" contiene un ritardo. Il raggruppamento per titolo impedisce di mescolare aziende diverse.
+
+```{r}
+crea_sequenze <- function(dati_mensili, fasi, finestra) {
+  tabella <- dati_mensili |> group_by(symbol)
+
+  # Con 3 mesi creo ritardo_3, ritardo_2 e ritardo_1, in questo ordine.
+  colonne <- paste0("ritardo_", finestra:1)
+  for (ritardo in finestra:1) {
+    nome <- paste0("ritardo_", ritardo)
+    ritardata <- mutate(tabella, valore = dplyr::lag(z, ritardo))
+    tabella[[nome]] <- ritardata$valore
+  }
+
+  # Escludo solo le righe per cui non ho ancora abbastanza mesi di storia.
+  tabella <- tabella |>
+    ungroup() |>
+    filter(fase %in% fasi) |>
+    drop_na(all_of(colonne))
+
+  storia <- select(tabella, all_of(colonne))
+  X <- array(as.matrix(storia), dim = c(nrow(tabella), finestra, 1L))
+  Y <- cbind(tabella$z, tabella$dev)
+
+  chiavi <- tabella |>
+    select(symbol, month, media, dev, osservato = log_varianza_yz)
+
+  list(X = X, Y = Y, chiavi = chiavi)
+}
+
+esempio <- crea_sequenze(dati_training, "training", 12)
+dim(esempio$X)
+```
+
+Con 12 mesi di storia il training produce (144-12)*100=13.200 esempi. In validazione e nel test la storia è già disponibile. Si ottengono rispettivamente 3.600 e 7.100 previsioni.
+
+# Addestramento di due LSTM
+# Funzioni di perdita
+La MSE penalizza il quadrato della differenza tra valori standardizzati. Per la QLIKE moltiplico quella differenza per la deviazione standard del titolo. Ottengo così d=log_V-log_Vhat e calcolo exp(d)-1-d.
+
+```{r}
+# Pezzo utile per il funzionamento di Kers3
+if (!riusa_stima) {
+  Sys.setenv(KERAS_BACKEND = "tensorflow")
+  # Riconosce anche l’ambiente r-lstm-clean usato in precedenza su Windows.
+  python <- file.path(Sys.getenv("LOCALAPPDATA"), "r-miniconda", "envs",
+                      "r-lstm-clean", "python.exe")
+  if (file.exists(python)) Sys.setenv(RETICULATE_PYTHON = python)
+  library(keras3)
+}
+
+perdita_mse <- function(y_true, y_pred) {
+  colonne <- op_split(y_true, 2L, axis = -1L)
+  osservato <- colonne[[1]]
+  op_square(osservato - y_pred)
+}
+
+perdita_qlike <- function(y_true, y_pred) {
+  colonne <- op_split(y_true, 2L, axis = -1L)
+  osservato <- colonne[[1]]
+  deviazione <- colonne[[2]]
+  differenza <- (osservato - y_pred) * deviazione
+  op_exp(differenza) - 1 - differenza
+}
+```
+
+# Architettura
+Per ogni prova si costruisce una rete nuova. Le otto unità LSTM elaborano una sequenza alla volta e condividono i parametri tra i titoli. Il dropout disattiva casualmente il 10% delle uscite durante il training. Lo strato finale restituisce una previsione standardizzata.
+```{r}
+modelli <- c("LSTM-MSE", "LSTM-QLIKE")
+
+crea_rete <- function(nome, finestra) {
+  set_random_seed(seme)
+  perdita <- if (nome == "LSTM-MSE") perdita_mse else perdita_qlike
+
+  rete <- keras_model_sequential(input_shape = c(finestra, 1L)) |>
+    layer_lstm(units = 8L) |>
+    layer_dropout(rate = 0.10) |>
+    layer_dense(units = 1L)
+
+  compile(rete, optimizer = optimizer_adam(learning_rate = 0.001), loss = perdita)
+  rete
+}
+```
+
+Per confrontare i titoli torno alla log-varianza originale. La rete riceve soltanto X. La colonna "osservato" servirà per calcolare gli errori.
+```{r}
+prevedi <- function(rete, campione, nome) {
+  previsione_z <- as.numeric(predict(rete, campione$X, verbose = 0L))
+  campione$chiavi |>
+    mutate(modello = nome, previsto = media + dev * previsione_z) |>
+    select(symbol, month, modello, osservato, previsto)
+}
+```
+
+# Sei prove in validazione
+Per ciascuna finestra provo entrambe le loss. Addestro per un massimo di 100 epoche, con 32 esempi alla volta. Se la perdita di validazione non migliora per 10 epoche, il training si ferma. Recuperano i pesi dell’epoca migliore.
+
+Il confronto delle finestre avviene separatamente per ogni loss. A parità di perdita si preferisce la finestra più breve.
+```{r}
+if (!riusa_stima) {
+  prove <- tibble()
+  previsioni_val <- tibble()
+
+  for (finestra in finestre) {
+    tr <- crea_sequenze(dati_training, "training", finestra)
+    va <- crea_sequenze(dati_training, "validation", finestra)
+
+    stopifnot(nrow(va$Y) == 3600)
+
+    for (nome in modelli) {
+      rete <- crea_rete(nome, finestra)
+      arresto <- callback_early_stopping(
+        monitor = "val_loss", patience = 10L, restore_best_weights = TRUE
+      )
+
+      storia <- fit(
+        rete, tr$X, tr$Y, validation_data = list(va$X, va$Y),
+        epochs = 100L, batch_size = 32L, callbacks = list(arresto), verbose = 0L
+      )
+
+      perdite <- as.numeric(storia$metrics$val_loss)
+      stopifnot(all(is.finite(perdite)))
+      prova <- tibble(modello = nome, lookback = finestra,
+                      epoca = which.min(perdite), val_loss = min(perdite))
+      prove <- bind_rows(prove, prova)
+
+      stime <- prevedi(rete, va, nome) |> mutate(lookback = finestra)
+      previsioni_val <- bind_rows(previsioni_val, stime)
+    }
+  }
+
+  scelte <- prove |>
+    arrange(val_loss, lookback) |>
+    group_by(modello) |>
+    slice_head(n = 1) |>
+    ungroup()
+
+  previsioni_val <- previsioni_val |>
+    semi_join(scelte, by = c("modello", "lookback")) |>
+    select(-lookback)
+}
+```
+
+# Ristima e test
+Ogni rete riparte da zero sui dati 2006–2020. La finestra e il numero di epoche sono quelli scelti in validazione. Dal 2021 si aggiorna la storia osservata, mantenendo fissi i pesi della rete. Il confronto riguarda quindi due procedure che possono differire anche per finestra ed epoche.
+```{r}
+configurazione <- list(serie = serie, finestre = finestre, seme = seme)
+
+if (!riusa_stima) {
+  previsioni_test <- tibble()
+
+  for (nome in modelli) {
+    scelta <- filter(scelte, modello == nome)
+    finestra <- scelta$lookback
+    tr <- crea_sequenze(dati_finali, c("training", "validation"), finestra)
+    te <- crea_sequenze(dati_finali, "test", finestra)
+    stopifnot(nrow(te$Y) == 7100)
+
+    rete <- crea_rete(nome, finestra)
+    fit(rete, tr$X, tr$Y, epochs = as.integer(scelta$epoca),
+        batch_size = 32L, verbose = 0L)
+
+    stime <- prevedi(rete, te, nome)
+    previsioni_test <- bind_rows(previsioni_test, stime)
+    save_model_weights(rete, file.path(cartella, paste0(nome, ".weights.h5")))
+  }
+
+  archivio <- list(config = configurazione, prove = prove, scelte = scelte,
+                   validazione = previsioni_val, test = previsioni_test)
+  saveRDS(archivio, file_stima)
+
+} else {
+  if (!file.exists(file_stima)) stop("Prima esegui con riusa_stima = FALSE.")
+  archivio <- readRDS(file_stima)
+  if (!identical(archivio$config, configurazione)) stop("Ripeti la stima con i nuovi dati.")
+  prove <- archivio$prove
+  scelte <- archivio$scelte
+  previsioni_val <- archivio$validazione
+  previsioni_test <- archivio$test
+}
+
+knitr::kable(prove, digits = 5)
+knitr::kable(scelte, digits = 5, caption = "Configurazioni selezionate")
+```
+
+# Valutazione statistica
+Il Naive prevede che la log-varianza del prossimo mese coincida con l’ultima osservata. Calcolo il ritardo prima di separare i campioni, così la previsione di gennaio usa dicembre dell’anno precedente.
+```{r}
+naive <- griglia |>
+  group_by(symbol) |>
+  mutate(previsto = lag(log_varianza_yz), ultimo_mese_osservato = lag(month)) |>
+  ungroup() |>
+  filter(fase != "training") |>
+  select(symbol, month, ultimo_mese_osservato, osservato = log_varianza_yz, previsto) |>
+  mutate(modello = "Naive")
+
+date_previsioni <- select(naive, symbol, month, ultimo_mese_osservato)
+previsioni <- bind_rows(previsioni_val, previsioni_test) |>
+  left_join(date_previsioni, by = c("symbol", "month")) |>
+  bind_rows(naive)
+
+stopifnot(all(previsioni$ultimo_mese_osservato < previsioni$month))
+stopifnot(!anyDuplicated(previsioni[c("symbol", "month", "modello")]))
+```
+
+La MSE di valutazione è calcolata sulla log-varianza originale. Con errore e=yhat-y, la QLIKE è exp(-e)-1+e. Per distinguere l’errore comune ai titoli da quello relativo, calcolo prima l’errore medio del mese, poi lo sottraggo a ciascun errore. Le due componenti quadratiche sommano alla MSE totale.
+```{r}
+errori <- previsioni |>
+  group_by(modello, month) |>
+  mutate(
+    errore = previsto - osservato,
+    errore_comune = mean(errore),
+    errore_relativo = errore - errore_comune,
+    QLIKE = expm1(-errore) + errore,
+    volatilita_prevista = exp(previsto / 2)
+  ) |>
+  ungroup()
+
+confronto <- filter(errori, month %in% mesi_test)
+validazione <- filter(errori, month < min(mesi_test))
+stopifnot(nrow(confronto) == 3 * 7100, all(is.finite(errori$QLIKE)))
+
+metriche <- function(tabella) {
+  summarise(tabella,
+    previsioni = n(),
+    MAE = mean(abs(errore)),
+    MSE = mean(errore^2),
+    RMSE = sqrt(MSE),
+    QLIKE = mean(QLIKE),
+    MSE_comune = mean(errore_comune^2),
+    MSE_relativo = mean(errore_relativo^2),
+    .groups = "drop"
+  )
+}
+
+metriche_test <- confronto |> group_by(modello) |> metriche()
+metriche_mese <- confronto |> group_by(modello, month) |> metriche()
+metriche_val <- validazione |> group_by(modello) |> metriche()
+knitr::kable(metriche_test, digits = 4)
+```
+
+# Valutazione finanziaria
+# Prezzi e rendimenti giornalieri
+Il primo giorno si compra alla chiusura. Da quel momento ogni posizione guadagna o perde in base al rendimento semplice del titolo. Una seduta mancante rimane visibile nella griglia. Un rendimento pari o inferiore a −100% richiede una verifica prima della simulazione.
+```{r}
+giorni <- dati$giornalieri |>
+  filter(date >= dati$calendario$test_start, date <= dati$calendario$test_end)
+
+date_test <- sort(unique(giorni$date))
+giorni <- giorni |>
+  filter(symbol %in% titoli) |>
+  select(date, symbol, close_adj, rendimento_semplice)
+
+stopifnot(!anyDuplicated(giorni[c("date", "symbol")]))
+
+pannello <- expand_grid(date = date_test, symbol = titoli) |>
+  left_join(giorni, by = c("date", "symbol"))
+
+problemi_prezzi <- pannello |>
+  filter(!is.finite(close_adj) | close_adj <= 0)
+
+problemi_rendimenti <- pannello |>
+  filter(date > min(date_test)) |>
+  filter(!is.finite(rendimento_semplice) | rendimento_semplice <= -1)
+
+if (nrow(problemi_prezzi) > 0) stop("Controlla problemi_prezzi.")
+if (nrow(problemi_rendimenti) > 0) stop("Controlla problemi_rendimenti.")
+```
+
+# Una colonna per titolo
+Con pivot_wider() passo da una riga per titolo e giorno a una riga per giorno. La prima colonna contiene la data. Le altre 100 contengono i rendimenti in ordine alfabetico. Mantengo lo stesso ordine per i pesi.
+```{r}
+rendimenti <- pannello |>
+  select(date, symbol, rendimento_semplice) |>
+  pivot_wider(names_from = symbol, values_from = rendimento_semplice) |>
+  arrange(date)
+
+R <- rendimenti |> select(all_of(titoli)) |> as.matrix()
+rownames(R) <- as.character(rendimenti$date)
+head(rendimenti[, 1:5])
+```
+
+## Quando si ribilancia?
+Per ogni mese si individua la prima data di mercato disponibile. Ci sono 71 date di investimento, di cui una iniziale e 70 ribilanciamenti successivi.
+```{r}
+date_ribilanciamento <- rendimenti |>
+  mutate(month = lubridate::floor_date(date, "month")) |>
+  group_by(month) |>
+  summarise(prima_seduta = min(date))
+
+stopifnot(identical(date_ribilanciamento$month, mesi_test))
+ribilancia <- date_test %in% date_ribilanciamento$prima_seduta
+head(date_ribilanciamento)
+```
+
+# Quanto investire in ciascun titolo?
+Divido l’inverso della volatilità prevista per la somma degli inversi di tutti i titoli del mese. Se due titoli hanno volatilità 10% e 20%, i rispettivi inversi sono 10 e 5. In un portafoglio di soli due titoli i pesi diventano 2/3 e 1/3.
+
+Moltiplicando tutte le volatilità per lo stesso fattore positivo, i pesi rimangono invariati. Questo spiega perché un miglioramento della componente comune della MSE può lasciare invariata l’allocazione.
+```{r}
+pesi_iv <- confronto |>
+  group_by(modello, month) |>
+  mutate(inverso = 1 / volatilita_prevista,
+         peso = inverso / sum(inverso)) |>
+  ungroup() |>
+  select(symbol, month, portafoglio = modello, peso)
+
+pesi_uguali <- expand_grid(symbol = titoli, month = mesi_test) |>
+  mutate(portafoglio = "Equal Weight", peso = 1 / length(titoli))
+
+pesi_portafogli <- bind_rows(pesi_iv, pesi_uguali)
+controllo <- pesi_portafogli |>
+  group_by(portafoglio, month) |>
+  summarise(totale = sum(peso), quanti = n_distinct(symbol), .groups = "drop")
+
+stopifnot(nrow(controllo) == 4 * length(mesi_test))
+stopifnot(all(controllo$quanti == 100), all(abs(controllo$totale - 1) < 1e-10))
+stopifnot(all(pesi_portafogli$peso > 0))
+head(pesi_portafogli)
+```
+
+# Tenere conto dei costi
+La commissione si paga sul valore assoluto di acquisti e vendite. Se spendiamo tutto il capitale in titoli, non resta denaro per le commissioni. Cerchiamo quindi l’importo che, sommato alle sue commissioni, esaurisce il capitale disponibile. uniroot() trova il valore che azzera la differenza. Per esempio, all’ingresso si investono 10.000/1,001 dollari.
+```{r}
+capitale_investibile <- function(disponibile, posizioni, pesi, aliquota) {
+  if (aliquota == 0) return(disponibile)
+
+  differenza <- function(importo) {
+    nuove_posizioni <- importo * pesi
+    scambi <- sum(abs(nuove_posizioni - posizioni))
+    commissione <- aliquota * scambi
+    importo + commissione - disponibile
+  }
+
+  soluzione <- uniroot(differenza, interval = c(0, disponibile), tol = 1e-9)
+  soluzione$root
+}
+```
+
+# Un giorno alla volta
+La funzione segue una strategia per tutto il test. Le posizioni sono espresse in dollari. Nelle giornate ordinarie si aggiornano solo i valori dei titoli. Alla prima chiusura del mese si applicano i pesi nuovi dopo aver registrato il rendimento delle posizioni precedenti. Il primo acquisto genera costi ma non entra nel turnover medio. Non è prevista una vendita finale.
+```{r}
+simula <- function(nome, aliquota) {
+  pesi_mensili <- pesi_portafogli |>
+    filter(portafoglio == nome) |>
+    pivot_wider(id_cols = month, names_from = symbol, values_from = peso) |>
+    arrange(month)
+
+  pesi <- pesi_mensili |> select(all_of(titoli)) |> as.matrix()
+  stopifnot(identical(pesi_mensili$month, mesi_test))
+
+  diario <- tibble(
+    portafoglio = nome, scenario = if (aliquota == 0) "Lordo" else "Netto",
+    date = date_test, month = lubridate::floor_date(date_test, "month"),
+    capitale = 0, rendimento = 0, volume_scambiato = 0, costo = 0, turnover = 0
+  )
+
+  capitale <- capitale_iniziale
+  posizioni <- rep(0, length(titoli))
+  mese <- 0
+
+  for (giorno in seq_along(date_test)) {
+    capitale_precedente <- capitale
+
+    # 1 Aggiorno i titoli già acquistati
+    if (giorno > 1) {
+      posizioni <- posizioni * (1 + R[giorno, ])
+      capitale <- sum(posizioni)
+    }
+
+    # 2 Alla prima chiusura del mese aggiorno le posizioni
+    if (ribilancia[giorno]) {
+      mese <- mese + 1
+      pesi_oggi <- pesi[mese, ]
+      disponibile <- capitale
+      capitale <- capitale_investibile(disponibile, posizioni, pesi_oggi, aliquota)
+
+      nuove_posizioni <- capitale * pesi_oggi
+      scambi <- sum(abs(nuove_posizioni - posizioni))
+      posizioni <- nuove_posizioni
+
+      diario$volume_scambiato[giorno] <- scambi
+      diario$costo[giorno] <- aliquota * scambi
+      if (giorno > 1) diario$turnover[giorno] <- scambi / (2 * disponibile)
+      stopifnot(abs(capitale + aliquota * scambi - disponibile) < 0.0001)
+    }
+
+    # 3 Registro il risultato della giornata
+    diario$capitale[giorno] <- capitale
+    diario$rendimento[giorno] <- capitale / capitale_precedente - 1
+  }
+  diario
+}
+```
+
+```{r}
+strategie <- unique(pesi_portafogli$portafoglio)
+risultati_portafogli <- tibble()
+
+for (nome in strategie) {
+  lordo <- simula(nome, 0)
+  netto <- simula(nome, costo_transazione)
+  risultati_portafogli <- bind_rows(risultati_portafogli, lordo, netto)
+}
+
+mensili <- risultati_portafogli |>
+  group_by(portafoglio, scenario, month) |>
+  summarise(
+    rendimento = prod(1 + rendimento) - 1,
+    capitale = last(capitale),
+    costo = sum(costo),
+    turnover = sum(turnover),
+    .groups = "drop"
+  )
+```
+
+# Risultati finanziari
+Per il CAGR si usa la crescita composta in 71 mesi. Per la volatilità e lo Sharpe si esclude la prima seduta, in cui si paga solo l’ingresso. Il drawdown confronta ogni giorno il capitale con il massimo raggiunto fino a quel momento, includendo i 10.000 dollari iniziali.
+```{r}
+rf_giorno <- (1 + rf_annuo)^(1/252) - 1
+
+metriche_portafogli <- risultati_portafogli |>
+  group_by(portafoglio, scenario) |>
+  arrange(date, .by_group = TRUE) |>
+  mutate(
+    massimo = cummax(pmax(capitale, capitale_iniziale)),
+    drawdown = capitale / massimo - 1
+  ) |>
+  summarise(
+    capitale_finale = last(capitale),
+    rendimento_periodo = capitale_finale / capitale_iniziale - 1,
+    CAGR = (1 + rendimento_periodo)^(12 / length(mesi_test)) - 1,
+    volatilita_annua = sd(rendimento[-1]) * sqrt(252),
+    Sharpe = mean(rendimento[-1] - rf_giorno) * 252 / volatilita_annua,
+    massimo_drawdown = min(drawdown),
+    turnover_periodo = sum(turnover),
+    turnover_medio_ribilanciamento = turnover_periodo / (length(mesi_test) - 1),
+    costi_totali = sum(costo),
+    .groups = "drop"
+  )
+
+metriche_portafogli |>
+  filter(scenario == "Netto") |>
+  select(portafoglio, capitale_finale, CAGR, volatilita_annua, Sharpe, massimo_drawdown) |>
+  knitr::kable(digits = 4)
+```
+
+```{r}
+grafico <- risultati_portafogli |> filter(scenario == "Netto") |>
+  ggplot(aes(date, capitale, colour = portafoglio)) +
+  geom_line(linewidth = 0.75) +
+  scale_colour_manual(values = c("Equal Weight" = "#52677B", "Naive" = "#D55E00",
+                                 "LSTM-MSE" = "#087F69", "LSTM-QLIKE" = "#663DA5")) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+  scale_y_continuous(labels = scales::label_number(big.mark = ".", decimal.mark = ",")) +
+  labs(title = "Evoluzione del capitale al netto dei costi",
+       subtitle = "Gennaio 2021 – novembre 2026  |  Ribilanciamento mensile",
+       x = NULL, y = "Capitale in USD", colour = NULL) +
+  theme_minimal(base_size = 12) + theme(legend.position = "bottom")
+print(grafico)
+
+ggsave(file.path(cartella, "capitale_netto.png"), grafico, width = 10, height = 5.5, dpi = 180)
+```
+
+# Valutazione economica
+Quanto pagherebbe l’investitore per passare da Naive a un’altra strategia? Uso i rendimenti giornalieri netti, incluso il costo iniziale. Per ogni avversione al rischio g, la commissione giornaliera delta rende uguali le utilità medie secondo Fleming, Kirby e Ostdiek (2001).
+$$
+u(R)=R-\frac{g}{2(1+g)}R^2,\qquad
+\overline{u(1+r-\delta)}=\overline{u(1+b)}.
+$$
+
+Qui r indica la strategia e b il benchmark. La formula usa il ramo crescente della funzione quadratica. La dispersione è la media degli scarti quadratici con denominatore pari al numero di giorni. Il controllo finale reinserisce la commissione nell’equazione iniziale.
+```{r}
+fee <- function(r, b, g) {
+  media_strategia <- mean(r)
+  media_naive <- mean(b)
+  var_strategia <- mean((r - media_strategia)^2)
+  var_naive <- mean((b - media_naive)^2)
+
+  radicando <- (1/g - media_naive)^2 + var_naive - var_strategia
+  if (radicando < 0 || media_strategia >= 1/g || media_naive >= 1/g) {
+    return(tibble(gamma = g, fee_bp_annui = NA_real_, fuori_dominio = NA_integer_))
+  }
+
+  delta <- media_strategia - 1/g + sqrt(radicando)
+  utilita <- function(R) R - g / (2 * (1 + g)) * R^2
+  vantaggio <- mean(utilita(1 + r - delta)) - mean(utilita(1 + b))
+  stopifnot(abs(vantaggio) < 1e-9)
+
+  tibble(
+    gamma = g,
+    fee_bp_annui = delta * 252 * 10000,
+    fuori_dominio = sum(r - delta >= 1/g | b >= 1/g)
+  )
+}
+```
+
+Per ottenere punti base annui si moltiplica la commissione giornaliera per 252 e per 10.000. Un valore positivo indica disponibilità a pagare. Un valore negativo indica la compensazione richiesta per cambiare strategia. La colonna "fuori_dominio" segnala le giornate in cui almeno una strategia raggiunge o supera il massimo della funzione di utilità.
+```{r}
+netti <- risultati_portafogli |>
+  filter(scenario == "Netto") |>
+  select(date, portafoglio, rendimento) |>
+  pivot_wider(names_from = portafoglio, values_from = rendimento) |>
+  arrange(date)
+
+commissioni <- tibble()
+alternative <- setdiff(strategie, "Naive")
+
+for (nome in alternative) {
+  for (g in avversione) {
+    risultato <- fee(netti[[nome]], netti$Naive, g)
+    risultato$portafoglio <- nome
+    commissioni <- bind_rows(commissioni, risultato)
+  }
+}
+
+knitr::kable(commissioni, digits = 2)
+```
+
+# Salvataggio
+Il file RDS conserva anche le tabelle dettagliate. Per consultare i risultati principali bastano i tre CSV.
+```{r}
+parametri <- dati_finali |> distinct(symbol, media, dev)
+risultati <- list(
+  titoli = titoli,
+  calendario = calendario,
+  lookback = setNames(scelte$lookback, scelte$modello),
+  confronto_lookback = prove,
+  scelte = scelte,
+  scaler = list(media = setNames(parametri$media, parametri$symbol),
+                dev = setNames(parametri$dev, parametri$symbol)),
+  epoche = c(MSE = scelte$epoca[scelte$modello == "LSTM-MSE"],
+             QLIKE = scelte$epoca[scelte$modello == "LSTM-QLIKE"]),
+  persistenza = persistenza,
+  spearman = persistenza_cross,
+  previsioni = confronto,
+  pesi = pesi_portafogli,
+  giornalieri = risultati_portafogli,
+  mensili = mensili,
+  statistiche = metriche_test,
+  statistiche_mensili = metriche_mese,
+  validazione = metriche_val,
+  portafogli = metriche_portafogli,
+  commissioni = commissioni,
+  rf_annuo = rf_annuo,
+  costo = costo_transazione
+)
+
+saveRDS(risultati, file.path(cartella, "risultati_portafogli.rds"))
+write_csv(metriche_test, file.path(cartella, "metriche_test.csv"))
+write_csv(metriche_portafogli, file.path(cartella, "metriche_portafogli.csv"))
+write_csv(commissioni, file.path(cartella, "fee_vs_naive.csv"))
+```
