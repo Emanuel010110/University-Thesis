@@ -1,0 +1,387 @@
+
+Per ciascuno dei 100 titoli, ogni mese si stima la varianza giornaliera usando i prezzi di apertura, massimo, minimo e chiusura. Il suo logaritmo è la variabile da prevedere. I rendimenti giornalieri servono invece a simulare i portafogli.
+
+# Campione e calendario
+I dati coprono gennaio 2006 – novembre 2026. Il 2020 rientra nella validazione. Il test inizia a gennaio 2021 e comprende 71 mesi.
+```{r}
+library(tidyverse)
+library(lubridate)
+
+file_csv <- "S&P 500 Historical Components & Changes (Updated).csv"
+inizio_stima <- as.Date("2006-01-01")
+inizio_validation <- as.Date("2018-01-01")
+inizio_test <- as.Date("2021-01-01")
+fine_test <- as.Date("2026-11-30")
+
+min_sedute <- 15L
+min_quota_volumi <- 0.95
+n_titoli <- 100L
+titoli_confronto <- c("AMZN", "HON", "JNJ", "NEE", "PG")
+riscarica <- FALSE
+
+# Le nuove elaborazioni non sovrascrivono il dataset originale.
+cartella <- "risultati_yz"
+id_periodo <- paste(format(c(inizio_stima, inizio_test, fine_test), "%Y%m"), collapse = "_")
+cache <- file.path(paste0("analisi_", id_periodo), "yahoo")
+dir.create(cartella, recursive = TRUE, showWarnings = FALSE)
+dir.create(cache, recursive = TRUE, showWarnings = FALSE)
+
+output <- function(nome) file.path(cartella, nome)
+salva <- function(x, nome) write_csv(x, output(nome))
+stopifnot(dir.exists(cartella), dir.exists(cache), min_sedute > 1,
+          inizio_stima < inizio_validation, inizio_validation < inizio_test,
+          inizio_test <= fine_test)
+```
+
+```{r}
+fine_stima <- inizio_test - 1L
+inizio_liquidita <- inizio_test %m-% months(12)
+download_start <- inizio_stima %m-% months(1) # Serve dicembre 2005 per il primo rendimento overnight
+download_end <- fine_test + 1L # Yahoo esclude il limite
+
+intervalli <- tibble(
+  test_id = paste(format(inizio_test, "%Y-%m"), format(fine_test, "%Y-%m"), sep = "_"),
+  train_start = inizio_stima, train_end = fine_stima,
+  test_start = inizio_test, test_end = fine_test,
+  validation_start = inizio_validation, fine_training_puro = inizio_validation - 1L
+)
+
+calendario <- tibble(month = seq.Date(inizio_stima, fine_test, by = "month")) |>
+  mutate(
+    periodo = if_else(month < inizio_test, "training", "test"),
+    fase = case_when(
+      month < inizio_validation ~ "training",
+      month < inizio_test ~ "validation",
+      TRUE ~ "test"
+    )
+  )
+
+mesi_stima <- calendario$month[calendario$month < inizio_test]
+mesi_test <- calendario$month[calendario$month >= inizio_test]
+salva(calendario, "calendario.csv")
+
+calendario |>
+  group_by(fase) |>
+  summarise(Dal = min(month), Al = max(month), Mesi = n()) |>
+  arrange(Dal) |>
+  knitr::kable(col.names = c("Fase", "Primo mese", "Ultimo mese", "Mesi"))
+```
+
+# Universo investibile
+Si usa l’ultima composizione dell'indice disponibile prima del test. I simboli vengono adattati alla convenzione di Yahoo Finance (per esempio, BRK.B diventa BRK-B).
+```{r}
+if (!file.exists(file_csv)) stop("CSV storico non trovato in ", getwd())
+storico <- read_csv(file_csv, show_col_types = FALSE)
+if (!all(c("date", "tickers") %in% names(storico))) {
+  stop("Il CSV deve contenere date e tickers.")
+}
+
+# Composizione per anno dell'indice S&P 500
+storico <- storico |>       
+  mutate(date = as.Date(date)) |>
+  filter(date < inizio_test)
+
+if (nrow(storico) == 0) stop("Nessuna composizione disponibile prima del test.")
+data_indice <- max(storico$date)
+
+componenti_indice <- storico |>
+  filter(date == data_indice) |>
+  separate_longer_delim(tickers, delim = ",") |>
+  transmute(
+    simbolo_indice = str_trim(tickers),
+    symbol = str_replace_all(simbolo_indice, fixed("."), "-")
+  ) |>
+  filter(!is.na(symbol), symbol != "") |>
+  distinct(symbol, .keep_all = TRUE) |>
+  arrange(symbol)
+salva(componenti_indice, "componenti_indice.csv")
+if (nrow(componenti_indice) < n_titoli) stop("Controllare la composizione storica.")
+```
+
+Al 2020-12-21 il file storico contiene 505 simboli distinti.
+
+# Prezzi giornalieri
+## Acquisizione
+Si riutilizzano i prezzi già archiviati per ogni titolo. Se manca una serie, si effettuano fino a tre tentativi di download. Dicembre 2005 consente di calcolare il rendimento overnight della prima seduta di gennaio 2006.
+
+```{r}
+campi <- c("date", "open", "high", "low", "close", "adjusted", "volume")
+
+scarica <- function(ticker) {
+  file <- file.path(cache, paste0(ticker, ".rds"))
+  if (!riscarica && file.exists(file)) {
+    x <- tryCatch(readRDS(file), error = function(e) NULL)
+    if (is.data.frame(x) && nrow(x) > 0 && all(c("symbol", campi) %in% names(x))) {
+      return(x)
+    }
+  }
+
+  if (!requireNamespace("tidyquant", quietly = TRUE)) {
+    stop("Installare tidyquant per scaricare i prezzi mancanti.")
+  }
+  for (attesa in c(0.5, 2, 5)) {
+    Sys.sleep(attesa)
+    x <- tryCatch(
+      tidyquant::tq_get(ticker, get = "stock.prices",
+                        from = download_start, to = download_end),
+      error = function(e) NULL
+    )
+    if (!is.data.frame(x) || !all(campi %in% names(x))) next
+
+    x <- x |>
+      select(all_of(campi)) |>
+      mutate(symbol = ticker, date = as.Date(date), .before = 1) |>
+      filter(between(date, download_start, fine_test)) |>
+      arrange(date)
+
+    if (nrow(x) > 0) {
+      saveRDS(x, file)
+      return(x)
+    }
+  }
+  tibble()
+}
+
+tickers <- union(componenti_indice$symbol, titoli_confronto)
+prezzi_lista <- map(tickers, scarica)
+
+download <- tibble(
+  symbol = tickers,
+  componente_indice = symbol %in% componenti_indice$symbol,
+  righe = map_int(prezzi_lista, nrow),
+  download_ok = righe > 0L
+)
+salva(download, "download.csv")
+knitr::kable(count(download, download_ok), col.names = c("Serie disponibile", "Titoli"))
+if (!any(download$download_ok)) stop("Nessun dato ricevuto da Yahoo Finance.")
+if (any(!download$download_ok)) {
+  warning("Alcuni ticker non sono disponibili. Controllare download.csv e i cambi di simbolo.")
+}
+
+prezzi <- bind_rows(prezzi_lista)
+rm(prezzi_lista)
+if (anyDuplicated(prezzi[c("symbol", "date")])) stop("Date duplicate per titolo.")
+sedute_mercato <- sort(unique(prezzi$date))
+```
+
+## Rettifica e pulizia
+Si eliminano i prezzi mancanti, non positivi o incoerenti con gli estremi della seduta. Il rapporto tra chiusura rettificata e chiusura originale si applica anche ad apertura, massimo e minimo. Si conserva la chiusura originale per calcolare il controvalore scambiato.
+
+```{r}
+campi_prezzo <- c("open", "high", "low", "close", "adjusted")
+puliti <- prezzi |>
+  filter(if_all(all_of(campi_prezzo), ~ is.finite(.x) & .x > 0)) |>
+  mutate(
+    fattore = adjusted / close,
+    massimo = pmax(open, close),
+    minimo = pmin(open, close)
+  ) |>
+  filter(high >= massimo * (1 - 1e-10), low <= minimo * (1 + 1e-10)) |>
+  transmute(
+    symbol, date, month = floor_date(date, "month"),
+    close_raw = close,
+    open_adj = open * fattore,
+    high_adj = pmax(high, massimo) * fattore,
+    low_adj = pmin(low, minimo) * fattore,
+    close_adj = adjusted,
+    volume = if_else(is.finite(volume) & volume >= 0, as.numeric(volume), NA_real_)
+  ) |>
+  filter(if_all(ends_with("_adj"), ~ is.finite(.x) & .x > 0)) |>
+  arrange(symbol, date)
+
+escluse <- nrow(prezzi) - nrow(puliti)
+rm(prezzi)
+```
+
+I controlli sui prezzi hanno escluso 210 osservazioni giornaliere.
+
+# Selezione dei titoli
+## Copertura storica
+Un titolo è ammissibile se ha almeno 15 sedute valide in ogni mese dal 2006 al 2020. La griglia completa permette di contare come zero anche i mesi del tutto assenti.
+```{r}
+conteggi <- puliti |>
+  filter(symbol %in% componenti_indice$symbol, month %in% mesi_stima) |>
+  count(symbol, month, name = "sedute")
+
+copertura <- expand_grid(symbol = componenti_indice$symbol, month = mesi_stima) |>
+  left_join(conteggi, by = c("symbol", "month")) |>
+  mutate(sedute = replace_na(sedute, 0L)) |>
+  group_by(symbol) |>
+  summarise(
+    mesi_richiesti = n(),
+    mesi_assenti = sum(sedute == 0L),
+    mesi_sotto_soglia = sum(sedute < min_sedute),
+    minimo_sedute = min(sedute),
+    copertura_completa = all(sedute >= min_sedute),
+    .groups = "drop"
+  ) |>
+  left_join(select(download, symbol, download_ok), by = "symbol")
+
+salva(copertura, "copertura_stima.csv")
+knitr::kable(count(copertura, download_ok, copertura_completa),
+             col.names = c("Serie disponibile", "Copertura sufficiente", "Titoli"))
+```
+
+## Liquidità
+Tra i titoli ammissibili si scelgono i 100 con il maggior controvalore giornaliero mediano nel 2020, calcolato come prezzo di chiusura per volume. Almeno il 95% delle sedute pulite deve avere un controvalore valido. A parità di mediana si segue l’ordine alfabetico del simbolo.
+
+L’universo è fissato prima del test. Poiché la selezione usa informazioni fino al 2020, la validazione riguarda un insieme di titoli definito a posteriori rispetto al suo inizio.
+```{r}
+candidati <- copertura |> filter(copertura_completa)
+graduatoria <- puliti |>
+  semi_join(candidati, by = "symbol") |>
+  filter(date >= inizio_liquidita, date <= fine_stima) |>
+  mutate(controvalore = close_raw * volume) |>
+  group_by(symbol) |>
+  summarise(
+    sedute = n(),
+    sedute_valide = sum(is.finite(controvalore)),
+    liquidita_mediana = median(controvalore, na.rm = TRUE),
+    liquidita_media = mean(controvalore, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  filter(sedute_valide >= min_quota_volumi * sedute,
+         is.finite(liquidita_mediana), liquidita_mediana > 0) |>
+  arrange(desc(liquidita_mediana), symbol) |>
+  mutate(posizione_liquidita = row_number(), .after = symbol)
+
+salva(graduatoria, "graduatoria_liquidita.csv")
+if (nrow(graduatoria) < n_titoli) {
+  stop("Candidati insufficienti. Verificare download.csv e copertura_stima.csv.")
+}
+selezionati <- slice_head(graduatoria, n = n_titoli)
+simboli_portafoglio <- selezionati$symbol
+simboli_analisi <- union(simboli_portafoglio, titoli_confronto)
+salva(selezionati, "selezione_100.csv")
+
+tibble(
+  Passaggio = c("Componenti", "Copertura sufficiente", "Liquidità valida", "Selezionati"),
+  Titoli = c(nrow(componenti_indice), nrow(candidati), nrow(graduatoria), nrow(selezionati))
+) |> knitr::kable()
+```
+
+# Stima Yang–Zhang
+## Componenti giornaliere
+Per ogni titolo si prende la chiusura della seduta precedente anche al cambio di mese. Se manca una seduta, si evita di attribuire a una sola notte il movimento di più giorni. Il calendario di riferimento è l’unione delle sedute osservate.
+```{r}
+giornalieri <- puliti |>
+  filter(symbol %in% simboli_analisi) |>
+  arrange(symbol, date) |>
+  group_by(symbol) |>
+  mutate(
+    seduta = match(date, sedute_mercato),
+    lag_valido = coalesce(seduta - dplyr::lag(seduta) == 1L, FALSE),
+    close_previous = if_else(lag_valido, dplyr::lag(close_adj), NA_real_),
+    rendimento_semplice = close_adj / close_previous - 1,
+    rendimento_log = log(close_adj / close_previous),
+    overnight = log(open_adj / close_previous),
+    open_close = log(close_adj / open_adj),
+    rogers_satchell =
+      log(high_adj / open_adj) * log(high_adj / close_adj) +
+      log(low_adj / open_adj) * log(low_adj / close_adj)
+  ) |>
+  ungroup() |>
+  left_join(calendario, by = "month") |>
+  mutate(periodo = replace_na(periodo, "buffer"), fase = replace_na(fase, "buffer"))
+rm(puliti)
+```
+
+## Una stima per titolo e mese
+Per ciascun mese con 15 sedute utilizzabili, le tre componenti dello stimatore Yang-Zhang vengono calcolate sulle stesse date. Le prime due sono varianze campionarie con denominatore n-1. La terza è la media dei contributi giornalieri Rogers–Satchell.
+```{r}
+peso_yz <- function(n) {
+  n[n < min_sedute] <- NA_integer_
+  0.34 / (1.34 + (n + 1) / (n - 1))
+}
+
+componenti <- giornalieri |>
+  filter(periodo != "buffer") |>
+  group_by(symbol, month) |>
+  summarise(
+    sedute = n(),
+    sedute_utili = sum(lag_valido),
+    varianza_overnight = var(overnight[lag_valido]),
+    varianza_open_close = var(open_close[lag_valido]),
+    varianza_rs = if (any(lag_valido)) mean(rogers_satchell[lag_valido]) else NA_real_,
+    .groups = "drop"
+  )
+
+# La griglia conserva anche i mesi senza dati.
+mensili <- expand_grid(symbol = simboli_analisi, month = calendario$month) |>
+  left_join(calendario, by = "month") |>
+  left_join(componenti, by = c("symbol", "month")) |>
+  mutate(
+    sedute = replace_na(sedute, 0L),
+    sedute_utili = replace_na(sedute_utili, 0L),
+    k = peso_yz(sedute_utili),
+    varianza_yz = varianza_overnight + k * varianza_open_close + (1 - k) * varianza_rs,
+    varianza_yz = if_else(is.finite(varianza_yz) & varianza_yz > 0, varianza_yz, NA_real_),
+    volatilita_yz = sqrt(varianza_yz),
+    volatilita_yz_annualizzata = sqrt(252 * varianza_yz),
+    log_varianza_yz = log(varianza_yz),
+    in_portafoglio = symbol %in% simboli_portafoglio
+  ) |>
+  arrange(symbol, month)
+```
+
+# Verifica e salvataggio
+La copertura dei prezzi e la disponibilità dei rendimenti possono differire. Una seduta con prezzi validi può avere una chiusura precedente mancante. Si segnalano i mesi insufficienti senza sostituire i titoli e senza imputare valori.
+```{r}
+mensili_100 <- filter(mensili, in_portafoglio)
+anomalie <- mensili |>
+  filter(!is.finite(log_varianza_yz)) |>
+  mutate(motivo = case_when(
+    sedute == 0L ~ "Mese assente",
+    sedute < min_sedute ~ "Sedute pulite insufficienti",
+    sedute_utili < min_sedute ~ "Lag validi insufficienti",
+    TRUE ~ "Varianza non positiva o non finita"
+  )) |>
+  select(symbol, month, fase, in_portafoglio, sedute, sedute_utili, motivo)
+
+riepilogo <- mensili_100 |>
+  group_by(fase) |>
+  summarise(
+    inizio = min(month), fine = max(month), mesi = n_distinct(month),
+    titoli = n_distinct(symbol), righe_attese = n(),
+    valori_validi = sum(is.finite(log_varianza_yz)),
+    mancanti = sum(!is.finite(log_varianza_yz)),
+    .groups = "drop"
+  ) |>
+  arrange(inizio)
+
+stopifnot(
+  data_indice < inizio_test,
+  n_distinct(mensili_100$symbol) == n_titoli,
+  !anyDuplicated(mensili_100[c("symbol", "month")]),
+  nrow(mensili_100) == n_titoli * nrow(calendario),
+  sum(mensili_100$fase == "test") == n_titoli * length(mesi_test),
+  all(mensili_100$month[mensili_100$fase == "test"] >= inizio_test)
+)
+
+riepilogo |>
+  select(fase, mesi, titoli, righe_attese, valori_validi, mancanti) |>
+  knitr::kable(col.names = c("Fase", "Mesi", "Titoli", "Righe", "Valide", "Mancanti"))
+```
+
+```{r}
+salva(anomalie, "mesi_da_verificare.csv")
+salva(riepilogo, "riepilogo.csv")
+salva(mensili_100, "mensili_100.csv")
+saveRDS(list(
+  calendario = intervalli,
+  calendario_mensile = calendario,
+  data_fotografia_indice = data_indice,
+  titoli_confronto = titoli_confronto,
+  titoli_portafoglio = selezionati,
+  giornalieri = giornalieri,
+  mensili = mensili,
+  mensili_100 = mensili_100,
+  anomalie = anomalie,
+  riepilogo = riepilogo
+), output("dati_analisi.rds"))
+if (any(anomalie$in_portafoglio)) {
+  warning("Valori mancanti nei 100 titoli. Consultare mesi_da_verificare.csv prima di modellare.")
+}
+```
+
+Il file dati_analisi.rds contiene le serie giornaliere, le stime mensili, il calendario e la selezione dei titoli.
